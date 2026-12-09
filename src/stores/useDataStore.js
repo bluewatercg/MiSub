@@ -56,7 +56,13 @@ export const useDataStore = defineStore('data', () => {
             subscriptions.value = cleanSubs;
             profiles.value = data.profiles || [];
             ruleTemplates.value = data.ruleTemplates || [];
-            settingsStore.setConfig({ ...DEFAULT_SETTINGS, ...data.config });
+            // capabilities 由服务端计算（是否绑定 D1、当前主存储），
+            // 只读，随 config 一起下发，供设置页判断持久化开关是否可用。
+            settingsStore.setConfig({
+                ...DEFAULT_SETTINGS,
+                ...data.config,
+                capabilities: data.capabilities || data.config?.capabilities || {},
+            });
 
             updateSnapshot();
             lastUpdated.value = new Date();
@@ -68,44 +74,54 @@ export const useDataStore = defineStore('data', () => {
         }
     }
 
+    let fetchDataPromise = null;
+
     async function fetchData(forceRefresh = false) {
-        if (isLoading.value) return;
+        if (fetchDataPromise) return fetchDataPromise;
 
         // Effective Cache Check
-        if (hasDataLoaded.value && !forceRefresh) return;
+        if (hasDataLoaded.value && !forceRefresh) return true;
 
         if (!forceRefresh) {
             const cachedData = dataCache.get();
             if (cachedData) {
                 hydrateFromData(cachedData);
-                return;
+                return true;
             }
         }
 
-        isLoading.value = true;
-        try {
-            const data = await api.get('/api/data');
+        fetchDataPromise = (async () => {
+            isLoading.value = true;
+            try {
+                const data = await api.get('/api/data');
 
-            if (data.error) {
-                throw new Error(data.error);
+                if (data.error) {
+                    throw new Error(data.error);
+                }
+
+                hydrateFromData(data); // Re-use hydration logic
+                pruneInvalidReferences(); // 数据拉取后执行自愈
+                clearDirty();
+                return true;
+            } catch (error) {
+                console.error('Failed to fetch data:', error);
+                showToast(t('store.fetchDataFailed', { message: error.message }), 'error');
+                // 不向调用方抛出：所有调用点都没有 try/catch，rejection 会冒泡成
+                // 全局 unhandledrejection，被 main.js 处理器再提示一次，
+                // 用户会看到两个「操作失败」弹窗。
+                return false;
+            } finally {
+                isLoading.value = false;
+                fetchDataPromise = null;
             }
-
-            hydrateFromData(data); // Re-use hydration logic
-            pruneInvalidReferences(); // 数据拉取后执行自愈
-            clearDirty();
-        } catch (error) {
-            console.error('Failed to fetch data:', error);
-            showToast(t('store.fetchDataFailed', { message: error.message }), 'error');
-            throw error;
-        } finally {
-            isLoading.value = false;
-        }
+        })();
+        return fetchDataPromise;
     }
 
     async function saveData() {
         if (isLoading.value) {
             showToast(t('store.tooFrequent'), 'warning');
-            return;
+            return false;
         }
 
         isLoading.value = true;
@@ -116,7 +132,7 @@ export const useDataStore = defineStore('data', () => {
 
         try {
             const sanitizedSubs = subscriptions.value.map((sub) => {
-                const { isUpdating, ...rest } = sub;
+                const { isUpdating, nodeCacheUpdatedAt, nodeCacheCount, ...rest } = sub;
                 return rest;
             });
 
@@ -167,20 +183,42 @@ export const useDataStore = defineStore('data', () => {
                 ruleTemplates: ruleTemplates.value,
                 config: settingsStore.config,
             });
+
+            return true;
         } catch (error) {
             console.error('[Store] Failed to save data:', error);
             showToast(t('store.saveDataFailed', { message: error.message }), 'error');
             saveState.value = 'idle';
-            throw error;
+            // 同 fetchData：提示一次即可，不再向上抛出避免二次弹窗
+            return false;
         } finally {
             isLoading.value = false;
         }
     }
 
-    async function saveSettings(newSettings) {
+    /**
+     * 保存设置（服务端会做 { ...oldSettings, ...newSettings } 合并，
+     * 所以可以只传变化的那几个字段）。
+     * @param {Object} newSettings
+     * @param {{ silent?: boolean, preferencesOnly?: boolean }} [options]
+     *        - silent=true 时不弹任何提示，由调用方给出更贴切的文案
+     *          （例如「忽略待处理项」不该弹「设置已更新」）。
+     *        - preferencesOnly=true 表示这次只改界面偏好：服务端会跳过
+     *          「清空节点缓存」和「发 TG 设置更新通知」这两个副作用。
+     *          仅当本次载荷确实不影响节点处理时才可传 true。
+     *          （请求头名字与 functions/modules/api-handler.js 里的读取一一对应）
+     * @returns {Promise<boolean>} 成功时为 true；失败时**抛出**（沿用既有约定，
+     *          调用方自行 catch，静默模式下尤其需要）
+     */
+    async function saveSettings(newSettings, options = {}) {
+        const { silent = false, preferencesOnly = false } = options;
         editorStore.setLoading(true);
         try {
-            const result = await api.post('/api/settings', newSettings);
+            const result = await api.post(
+                '/api/settings',
+                newSettings,
+                preferencesOnly ? { headers: { 'X-MiSub-Save-Scope': 'preferences' } } : {}
+            );
 
             if (!result.success) {
                 throw new Error(result.message || t('store.saveSettingsFailed'));
@@ -188,13 +226,16 @@ export const useDataStore = defineStore('data', () => {
 
             settingsStore.updateConfig(newSettings);
             syncCachedConfig(settingsStore.config);
-            showToast(t('store.settingsUpdated'), 'success');
+            if (!silent) showToast(t('store.settingsUpdated'), 'success');
+            return true;
         } catch (error) {
             console.error('Failed to save settings:', error);
-            showToast(
-                t('store.saveSettingsFailedWithMessage', { message: error.message }),
-                'error'
-            );
+            if (!silent) {
+                showToast(
+                    t('store.saveSettingsFailedWithMessage', { message: error.message }),
+                    'error'
+                );
+            }
             throw error;
         } finally {
             editorStore.setLoading(false);
@@ -294,7 +335,28 @@ export const useDataStore = defineStore('data', () => {
     function removeProfile(id) {
         const index = profiles.value.findIndex((p) => p.id === id || p.customId === id);
         if (index !== -1) {
-            profiles.value.splice(index, 1);
+            const removed = profiles.value.splice(index, 1)[0];
+            removeProfileFromProfiles([removed.id, removed.customId].filter(Boolean));
+        }
+    }
+
+    function removeProfileFromProfiles(profileIds) {
+        const idsToRemove = Array.isArray(profileIds) ? new Set(profileIds) : new Set([profileIds]);
+        if (idsToRemove.size === 0) return;
+
+        let modified = false;
+        profiles.value.forEach((profile) => {
+            if (Array.isArray(profile.subProfiles) && profile.subProfiles.length > 0) {
+                const originalLength = profile.subProfiles.length;
+                profile.subProfiles = profile.subProfiles.filter((id) => !idsToRemove.has(id));
+                if (profile.subProfiles.length !== originalLength) {
+                    modified = true;
+                }
+            }
+        });
+
+        if (modified) {
+            profiles.value = [...profiles.value];
         }
     }
 
@@ -443,6 +505,7 @@ export const useDataStore = defineStore('data', () => {
         addProfile,
         overwriteProfiles,
         removeProfile,
+        removeProfileFromProfiles,
         removeManualNodeFromProfiles,
         removeSubscriptionFromProfiles,
         markDirty,

@@ -5,11 +5,14 @@
     import { useDataStore } from '../../../stores/useDataStore.js';
     import { useManualNodes } from '../../../composables/useManualNodes.js';
     import { useI18n } from '../../../i18n/index.js';
+    import { isNetworkErrorMessage } from '../../../utils/network-error.js';
+    import { copyTextToClipboard } from '../../../utils/clipboard.js';
     import Modal from '../../forms/Modal.vue';
     import NodeFilters from './components/NodeFilters.vue';
     import NodeList from './components/NodeList.vue';
     import NodeCard from './components/NodeCard.vue';
     import NodePagination from './components/NodePagination.vue';
+    import { REGION_EMOJI } from '../../../../functions/modules/utils/geo-utils.js';
 
     const isDev = import.meta.env.DEV;
     const { t } = useI18n();
@@ -39,6 +42,8 @@
     const loading = ref(false);
     const error = ref('');
     const allNodes = ref([]); // 存储所有节点
+    // 预览数据来源：persistence=读 D1 快照；live=本次实时拉取
+    const nodeSource = ref('live');
     const currentPage = ref(1);
     const pageSize = ref(24);
     const viewMode = ref('list'); // 'list' 或 'card'
@@ -116,12 +121,12 @@
             addNodesFromBulk(nodesToAdd);
 
             // Add nodes to the manual list. Profile association remains an explicit follow-up action.
-            showToast(`已成功提取 ${urls.length} 个节点至手动列表，请记得保存更改。`, 'success');
+            showToast(t('nodePreview.extractedToManual', { count: urls.length }), 'success');
 
             pickingMode.value = false;
             selectedUrls.value.clear();
         } catch (err) {
-            showToast('保存选择失败: ' + err.message, 'error');
+            showToast(t('nodePreview.saveSelectionFailed', { message: err.message }), 'error');
         }
     };
 
@@ -130,13 +135,19 @@
         if (props.profileName) {
             return props.profileName;
         }
-        return props.subscriptionName || '未知订阅';
+        return props.subscriptionName || t('nodePreview.unknownSubscription');
     });
 
     const subtitle = computed(() => {
-        return props.profileId
+        const base = props.profileId
             ? t('nodePreview.profileSubtitle')
             : t('nodePreview.subscriptionSubtitle');
+        // 括号里直接标出来源，避免用户把预览结果和卡片上的节点数/流量混为一谈
+        const sourceTag =
+            nodeSource.value === 'persistence'
+                ? t('nodePreview.sourceSnapshotTag')
+                : t('nodePreview.sourceLiveTag');
+        return nodeSource.value ? `${base}${sourceTag}` : base;
     });
 
     // 过滤后的节点
@@ -260,7 +271,7 @@
             } else if (props.subscriptionUrl) {
                 requestData.url = props.subscriptionUrl;
             } else {
-                throw new Error('缺少必要的参数');
+                throw new Error(t('nodePreview.missingParams'));
             }
 
             if (isDev) {
@@ -273,10 +284,11 @@
             }
 
             if (!data.success) {
-                throw new Error(data.error || '获取节点失败');
+                throw new Error(data.error || t('nodePreview.fetchFailed'));
             }
 
             allNodes.value = data.nodes || [];
+            nodeSource.value = data.nodeSource === 'persistence' ? 'persistence' : 'live';
             protocolStats.value = data.stats?.protocols || {};
             regionStats.value = data.stats?.regions || {};
 
@@ -330,18 +342,18 @@
             // 重置页码
             currentPage.value = 1;
         } catch (err) {
-            // 提供更友好的错误信息
+            // 提供更友好的错误信息（文案与 useNodePreview.js 保持同一套 key）
             if (err instanceof APIError && err.status === 401) {
                 try {
                     await api.get('/api/data');
-                    error.value = '认证异常，请刷新页面后重试';
+                    error.value = t('nodePreview.authAbnormal');
                 } catch (testErr) {
-                    error.value = '认证失败，请重新登录后再试';
+                    error.value = t('nodePreview.authFailed');
                 }
-            } else if (err.message.includes('网络')) {
-                error.value = '网络连接失败，请检查网络连接';
+            } else if (isNetworkErrorMessage(err?.message)) {
+                error.value = t('nodePreview.networkFailed');
             } else {
-                error.value = err.message || '加载节点失败';
+                error.value = err.message || t('nodePreview.loadFailed');
             }
 
             allNodes.value = [];
@@ -352,25 +364,12 @@
 
     // 复制节点链接
     const copyNodeUrl = async (node, nodeId) => {
-        try {
-            await navigator.clipboard.writeText(node.url);
-            copiedNodeId.value = nodeId;
-            setTimeout(() => {
-                copiedNodeId.value = '';
-            }, 2000);
-        } catch (err) {
-            // 降级方案
-            const textArea = document.createElement('textarea');
-            textArea.value = node.url;
-            document.body.appendChild(textArea);
-            textArea.select();
-            document.execCommand('copy');
-            document.body.removeChild(textArea);
-            copiedNodeId.value = nodeId;
-            setTimeout(() => {
-                copiedNodeId.value = '';
-            }, 2000);
-        }
+        const ok = await copyTextToClipboard(node.url);
+        if (!ok) return;
+        copiedNodeId.value = nodeId;
+        setTimeout(() => {
+            copiedNodeId.value = '';
+        }, 2000);
     };
 
     // 获取协议类型的显示样式
@@ -394,8 +393,9 @@
     // 获取地区 Emoji
     const getRegionEmoji = (region) => {
         if (!region) return '🌐';
+        if (REGION_EMOJI[region]) return REGION_EMOJI[region];
 
-        // 常见国家/地区映射
+        // 英文代码别名。中文地区名以 geo-utils 的旗帜表为准，台湾固定为 🇨🇳。
         const regionMap = {
             HK: '🇭🇰',
             'Hong Kong': '🇭🇰',
@@ -549,7 +549,7 @@
                         </h3>
                     </div>
                     <p
-                        class="text-[11px] font-medium text-gray-400 dark:text-gray-500 uppercase tracking-widest pl-3.5"
+                        class="text-[11px] font-medium text-gray-500 dark:text-gray-400 uppercase tracking-widest pl-3.5"
                     >
                         {{ subtitle }}
                     </p>
@@ -571,7 +571,8 @@
                     </button>
                     <button
                         @click="closeModal"
-                        class="p-2.5 rounded-xl bg-gray-100 dark:bg-gray-700/50 text-gray-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-all"
+                        class="p-2.5 rounded-xl bg-gray-100 dark:bg-gray-700/50 text-gray-500 dark:text-gray-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-all"
+                        :aria-label="t('common.close')"
                     >
                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path
@@ -587,6 +588,29 @@
         </template>
 
         <template #body>
+            <!-- 数据来源说明：未启用持久化时提醒这是实时拉取结果 -->
+            <div
+                v-if="!loading && !error && allNodes.length > 0"
+                class="mx-4 mt-4 flex items-start gap-2 rounded-xl border px-4 py-3 text-xs leading-relaxed sm:mx-8"
+                :class="
+                    nodeSource === 'persistence'
+                        ? 'border-emerald-200/70 bg-emerald-50/70 text-emerald-700 dark:border-emerald-500/20 dark:bg-emerald-500/10 dark:text-emerald-300'
+                        : 'border-amber-200/70 bg-amber-50/70 text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300'
+                "
+                data-testid="node-preview-source-banner"
+            >
+                <span class="mt-[1px] shrink-0 font-bold">
+                    {{ nodeSource === 'persistence' ? 'ⓘ' : '!' }}
+                </span>
+                <span>
+                    {{
+                        nodeSource === 'persistence'
+                            ? t('nodePreview.sourceSnapshotHint')
+                            : t('nodePreview.sourceLiveHint')
+                    }}
+                </span>
+            </div>
+
             <!-- 统计信息 -->
             <div
                 v-if="!loading && !error && Object.keys(protocolStats).length > 0"
@@ -617,7 +641,7 @@
                             </div>
                             <div>
                                 <div
-                                    class="text-xs font-bold text-gray-400 uppercase tracking-tighter dark:text-gray-500"
+                                    class="text-xs font-bold text-gray-500 uppercase tracking-tighter dark:text-gray-400"
                                 >
                                     Nodes Total
                                 </div>
@@ -654,7 +678,7 @@
                             </div>
                             <div>
                                 <div
-                                    class="text-xs font-bold text-gray-400 uppercase tracking-tighter dark:text-gray-500"
+                                    class="text-xs font-bold text-gray-500 uppercase tracking-tighter dark:text-gray-400"
                                 >
                                     Protocols
                                 </div>
@@ -691,7 +715,7 @@
                             </div>
                             <div>
                                 <div
-                                    class="text-xs font-bold text-gray-400 uppercase tracking-tighter dark:text-gray-500"
+                                    class="text-xs font-bold text-gray-500 uppercase tracking-tighter dark:text-gray-400"
                                 >
                                     Regions
                                 </div>
@@ -728,7 +752,7 @@
                             </div>
                             <div>
                                 <div
-                                    class="text-xs font-bold text-gray-400 uppercase tracking-tighter dark:text-gray-500"
+                                    class="text-xs font-bold text-gray-500 uppercase tracking-tighter dark:text-gray-400"
                                 >
                                     Total Pages
                                 </div>
@@ -848,7 +872,7 @@
                             class="rounded-xl border border-dashed border-gray-300 bg-white/70 px-8 py-8 text-center dark:border-gray-700 dark:bg-gray-900/50"
                         >
                             <svg
-                                class="mx-auto h-12 w-12 text-gray-400"
+                                class="mx-auto h-12 w-12 text-gray-500 dark:text-gray-400"
                                 fill="none"
                                 stroke="currentColor"
                                 viewBox="0 0 24 24"

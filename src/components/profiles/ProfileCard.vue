@@ -35,6 +35,9 @@
     const subscriptionCount = computed(() =>
         Array.isArray(props.profile?.subscriptions) ? props.profile.subscriptions.length : 0
     );
+    const subProfileCount = computed(() =>
+        Array.isArray(props.profile?.subProfiles) ? props.profile.subProfiles.length : 0
+    );
     const manualNodeCount = computed(() =>
         Array.isArray(props.profile?.manualNodes) ? props.profile.manualNodes.length : 0
     );
@@ -47,7 +50,9 @@
         class="group flex min-h-[180px] flex-col rounded-xl border border-gray-100 bg-white shadow-sm transition-all duration-300 hover:-translate-y-0.5 hover:shadow-xl hover:shadow-primary-500/5 dark:border-white/10 dark:bg-gray-900/70"
         :class="[compact ? 'p-4' : 'p-5', { 'opacity-60 grayscale-[0.5]': !isEnabled }]"
     >
-        <div class="flex items-start justify-between gap-3" :class="compact ? 'flex-col' : ''">
+        <div
+            class="flex flex-col items-stretch gap-3 sm:flex-row sm:items-start sm:justify-between"
+        >
             <div class="min-w-0 flex-1 space-y-2">
                 <div class="flex flex-wrap items-center gap-2">
                     <span
@@ -74,24 +79,35 @@
                 >
                     {{ profile.name }}
                 </p>
-                <p class="text-sm text-gray-500 dark:text-gray-400">
-                    {{
-                        t('profiles.counts', {
-                            subscriptions: subscriptionCount,
-                            nodes: manualNodeCount,
-                        })
-                    }}
+                <p
+                    class="text-sm text-gray-500 dark:text-gray-400 flex flex-wrap items-center gap-1.5"
+                >
+                    <span>
+                        {{
+                            t('profiles.counts', {
+                                subscriptions: subscriptionCount,
+                                nodes: manualNodeCount,
+                            })
+                        }}
+                    </span>
+                    <span
+                        v-if="subProfileCount > 0"
+                        class="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300"
+                    >
+                        🧩 {{ t('profileModal.subProfilesCountBadge', { count: subProfileCount }) }}
+                    </span>
                 </p>
             </div>
 
             <div
-                class="shrink-0 flex items-center gap-1 opacity-100 transition-opacity duration-200"
+                class="shrink-0 flex flex-wrap items-center justify-end gap-1 self-end opacity-100 transition-opacity duration-200 sm:self-auto"
                 :class="compact ? 'self-end flex-wrap justify-end' : ''"
             >
                 <button
                     @click.stop="emit('preview')"
-                    class="p-2.5 rounded-full hover:bg-primary-50 dark:hover:bg-white/10 text-gray-400 hover:text-primary-500 transition-colors min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center"
+                    class="p-2.5 rounded-full hover:bg-primary-50 dark:hover:bg-white/10 text-gray-500 dark:text-gray-400 hover:text-primary-500 transition-colors min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center"
                     :title="t('actions.previewNodes')"
+                    :aria-label="t('actions.previewNodes')"
                 >
                     <svg
                         xmlns="http://www.w3.org/2000/svg"
@@ -115,8 +131,9 @@
                 </button>
                 <button
                     @click.stop="emit('qrcode')"
-                    class="p-2.5 rounded-full hover:bg-primary-50 dark:hover:bg-white/10 text-gray-400 hover:text-primary-500 transition-colors min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center"
+                    class="p-2.5 rounded-full hover:bg-primary-50 dark:hover:bg-white/10 text-gray-500 dark:text-gray-400 hover:text-primary-500 transition-colors min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center"
                     :title="t('actions.showQrCode')"
+                    :aria-label="t('actions.showQrCode')"
                 >
                     <svg
                         xmlns="http://www.w3.org/2000/svg"
@@ -140,8 +157,9 @@
                 </button>
                 <button
                     @click.stop="emit('edit')"
-                    class="p-2.5 rounded-full hover:bg-primary-50 dark:hover:bg-white/10 text-gray-400 hover:text-primary-500 transition-colors min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center"
+                    class="p-2.5 rounded-full hover:bg-primary-50 dark:hover:bg-white/10 text-gray-500 dark:text-gray-400 hover:text-primary-500 transition-colors min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center"
                     :title="t('actions.edit')"
+                    :aria-label="t('actions.edit')"
                 >
                     <svg
                         xmlns="http://www.w3.org/2000/svg"
@@ -160,8 +178,9 @@
                 </button>
                 <button
                     @click.stop="emit('delete')"
-                    class="p-2.5 rounded-full hover:bg-red-50 dark:hover:bg-red-500/20 text-gray-400 hover:text-red-500 transition-colors min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center"
+                    class="p-2.5 rounded-full hover:bg-red-50 dark:hover:bg-red-500/20 text-gray-500 dark:text-gray-400 hover:text-red-500 transition-colors min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center"
                     :title="t('actions.delete')"
+                    :aria-label="t('actions.delete')"
                 >
                     <svg
                         xmlns="http://www.w3.org/2000/svg"
@@ -261,8 +280,9 @@
                 <template v-if="isSorting">
                     <button
                         @click="emit('move-up')"
-                        class="p-1 rounded-full hover:bg-gray-500/10 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                        class="p-1 rounded-full hover:bg-gray-500/10 text-gray-500 dark:text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 touch-target"
                         :title="t('actions.moveUp')"
+                        :aria-label="t('actions.moveUp')"
                     >
                         <svg
                             xmlns="http://www.w3.org/2000/svg"
@@ -281,8 +301,9 @@
                     </button>
                     <button
                         @click="emit('move-down')"
-                        class="p-1 rounded-full hover:bg-gray-500/10 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                        class="p-1 rounded-full hover:bg-gray-500/10 text-gray-500 dark:text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 touch-target"
                         :title="t('actions.moveDown')"
+                        :aria-label="t('actions.moveDown')"
                     >
                         <svg
                             xmlns="http://www.w3.org/2000/svg"

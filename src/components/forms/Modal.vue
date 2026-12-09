@@ -30,10 +30,21 @@
             type: String,
             default: '',
         },
+        confirmVariant: {
+            type: String,
+            default: 'primary',
+            validator: (value) => ['primary', 'danger'].includes(value),
+        },
+        // 允许上层弹窗（如确认框）覆盖层级，避免被后打开的 Modal 盖住
+        zIndex: {
+            type: String,
+            default: '',
+        },
     });
 
     const emit = defineEmits(['update:show', 'confirm']);
     const { t } = useI18n();
+    const zIndexStyle = computed(() => props.zIndex || 'var(--z-modal)');
     const confirmLabel = computed(() => props.confirmText || t('actions.confirm'));
     const cancelLabel = computed(() => props.cancelText || t('actions.cancel'));
     const confirmTitle = computed(() => props.confirmButtonTitle || t('actions.confirm'));
@@ -135,7 +146,7 @@
             <div
                 v-if="show"
                 class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
-                :style="{ zIndex: 'var(--z-modal)' }"
+                :style="{ zIndex: zIndexStyle }"
                 @pointerdown.capture="handleBackdropPointerDown"
                 @click="handleBackdropClick"
                 role="dialog"
@@ -147,7 +158,7 @@
                         v-if="show"
                         ref="modalPanelRef"
                         tabindex="-1"
-                        class="bg-white/90 dark:bg-gray-900/90 backdrop-blur-xl misub-radius-lg shadow-2xl w-full text-left ring-1 ring-black/5 dark:ring-white/10 flex flex-col max-h-[85vh] lg:max-h-[90vh] border border-white/20 dark:border-white/5 focus:outline-none"
+                        class="bg-white/90 dark:bg-gray-900/90 backdrop-blur-xl misub-radius-lg shadow-2xl w-full text-left ring-1 ring-black/5 dark:ring-white/10 flex flex-col max-h-[85vh] lg:max-h-[90vh] border border-white/20 dark:border-white/5 focus-visible:outline-none"
                         :class="{
                             'max-w-sm': size === 'sm',
                             'max-w-md': size === 'md',
@@ -161,7 +172,7 @@
                         }"
                         @click.stop
                     >
-                        <div :id="titleId" class="p-6 pb-4 shrink-0">
+                        <div :id="titleId" class="shrink-0 px-4 pt-5 pb-3 sm:px-6 sm:pt-6 sm:pb-4">
                             <slot name="title">
                                 <h3 class="text-lg font-bold text-gray-900 dark:text-white">
                                     {{ t('common.confirmAction') }}
@@ -169,7 +180,9 @@
                             </slot>
                         </div>
 
-                        <div class="px-6 pb-6 grow overflow-y-auto">
+                        <div
+                            class="min-h-0 grow overflow-y-auto overscroll-contain px-4 pb-5 sm:px-6 sm:pb-6"
+                        >
                             <slot name="body">
                                 <p class="text-sm text-gray-500 dark:text-gray-400">
                                     {{ t('common.confirmContinue') }}
@@ -178,7 +191,7 @@
                         </div>
 
                         <div
-                            class="p-6 pt-4 flex justify-end space-x-3 shrink-0 border-t border-gray-200 dark:border-gray-700"
+                            class="flex shrink-0 justify-end gap-3 border-t border-gray-200 px-4 py-4 dark:border-gray-700 sm:px-6 sm:py-5"
                         >
                             <slot name="footer">
                                 <button
@@ -194,7 +207,12 @@
                                         (confirmKeyword && confirmInput !== confirmKeyword)
                                     "
                                     :title="confirmDisabled ? confirmTitle : t('actions.confirm')"
-                                    class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm misub-radius-lg transition-colors disabled:bg-gray-400 dark:disabled:bg-gray-600 disabled:opacity-70 disabled:cursor-not-allowed"
+                                    class="px-4 py-2 text-white font-semibold text-sm misub-radius-lg transition-colors disabled:bg-gray-400 dark:disabled:bg-gray-600 disabled:opacity-70 disabled:cursor-not-allowed"
+                                    :class="
+                                        confirmVariant === 'danger'
+                                            ? 'bg-red-600 hover:bg-red-700'
+                                            : 'bg-indigo-600 hover:bg-indigo-700'
+                                    "
                                 >
                                     {{ confirmLabel }}
                                 </button>

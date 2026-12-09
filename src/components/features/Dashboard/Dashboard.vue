@@ -1,6 +1,9 @@
 <script setup>
-    import { ref, computed, onMounted, onUnmounted, defineAsyncComponent, watch } from 'vue';
+    import { ref, computed, onMounted, onUnmounted, defineAsyncComponent } from 'vue';
     import { formatBytes } from '../../../lib/utils.js';
+    import { getProfileShareIdentifier } from '../../../utils/profile-link.js';
+    import { inferAirportRootDomain } from '../../../utils/airport-domain.js';
+    import { rememberDomainName } from '../../../utils/domain-name-memory.js';
     import { useToastStore } from '../../../stores/toast.js';
     import { useUIStore } from '../../../stores/ui.js';
     import { useDataStore } from '../../../stores/useDataStore.js';
@@ -13,6 +16,7 @@
     import { useBackupLogic } from '../../../composables/useBackupLogic.js';
     import { storeToRefs } from 'pinia';
     import { useI18n } from '@/i18n/index.js';
+    import { readRawPreference, writeRawPreference } from '@/utils/local-preference.js';
 
     const isDev = import.meta.env.DEV;
 
@@ -60,6 +64,13 @@
 
     const saveState = ref('idle');
 
+    // 节点持久化是否生效：D1 能力可用 + 用户已开启
+    const persistenceEnabled = computed(() => {
+        const config = settings.value || {};
+        const capabilities = config.capabilities || {};
+        return capabilities.available === true && config.enableNodePersistence === true;
+    });
+
     // Wrapper for markDirty to also reset saveState
     const markDirty = () => {
         dataStore.markDirty();
@@ -97,7 +108,7 @@
                 const token = settings.value.profileToken;
                 const baseUrl = window.location.origin;
                 // Using similar logic to useProfiles copy link
-                const idToUse = profile.customId || profile.id;
+                const idToUse = getProfileShareIdentifier(profile);
                 qrCodeUrl.value = `${baseUrl}/${token}/${idToUse}`;
                 qrCodeTitle.value = profile.name || t('profiles.qrCodeTitle');
                 showQRCodeModal.value = true;
@@ -115,6 +126,12 @@
 
     const {
         subscriptions,
+        searchQuery: subscriptionSearchQuery,
+        filteredSubscriptions: filteredSubscriptionList,
+        filteredCount: filteredSubscriptionCount,
+        isRefreshing: isRefreshingSubscriptions,
+        refreshError: subscriptionRefreshError,
+        lastRefreshAt: lastSubscriptionRefreshAt,
         subsCurrentPage,
         subsTotalPages,
         paginatedSubscriptions,
@@ -127,9 +144,6 @@
         addSubscriptionsFromBulk,
         handleUpdateNodeCount,
         batchUpdateAllSubscriptions,
-        startAutoUpdate,
-        stopAutoUpdate,
-        restartAutoUpdate,
         reorderSubscriptions,
     } = useSubscriptions(markDirty);
 
@@ -225,6 +239,7 @@
     const showSubscriptionImportModal = ref(false);
     const showLogModal = ref(false);
     const logProfileName = ref('');
+    const logProfileId = ref('');
     const showBatchDeleteModal = ref(false);
     const batchDeleteIds = ref([]);
     const showDedupModal = ref(false);
@@ -271,33 +286,19 @@
     onMounted(() => {
         initializeState();
         window.addEventListener('beforeunload', handleBeforeUnload);
-        const savedViewMode = localStorage.getItem('manualNodeViewMode');
+        const savedViewMode = readRawPreference('manualNodeViewMode');
         if (savedViewMode) {
             manualNodeViewMode.value = savedViewMode;
         }
-        // 启动订阅自动更新定时器（每30分钟）
-        startAutoUpdate();
     });
 
     onUnmounted(() => {
         window.removeEventListener('beforeunload', handleBeforeUnload);
-        // 停止订阅自动更新定时器
-        stopAutoUpdate();
     });
-
-    // 监听设置变更，重启自动更新定时器
-    watch(
-        () => settings.value?.autoUpdateInterval,
-        (newInterval) => {
-            if (newInterval !== undefined) {
-                restartAutoUpdate(newInterval);
-            }
-        }
-    );
 
     const setViewMode = (mode) => {
         manualNodeViewMode.value = mode;
-        localStorage.setItem('manualNodeViewMode', mode);
+        writeRawPreference('manualNodeViewMode', mode);
     };
 
     // --- 其他 JS 逻辑 (省略) ---
@@ -401,6 +402,20 @@
         showToast(t('manualNodes.groupOrderUpdated'), 'success');
     };
 
+    // 应用识别到的机场名（来自订阅响应头 / 官网标题）
+    const handleApplyDetectedName = (subscriptionId, name) => {
+        const target = String(name || '').trim();
+        if (!target) return;
+        const subscription = subscriptions.value.find((s) => s.id === subscriptionId);
+        if (!subscription) return;
+        // useSubscriptions.updateSubscription requires the complete subscription object.
+        updateSubscription({ ...subscription, name: target });
+        // Persist the confirmed name by airport root domain, matching the groups page.
+        const domain = inferAirportRootDomain(subscription.url);
+        if (domain) rememberDomainName(domain, target);
+        showToast(t('subscriptions.nameApplied', { name: target }), 'success');
+    };
+
     // 节点预览处理函数
     const handlePreviewSubscription = (subscriptionId) => {
         const subscription = subscriptions.value.find((s) => s.id === subscriptionId);
@@ -430,6 +445,7 @@
         const profile = profiles.value.find((p) => p.id === profileId || p.customId === profileId);
         if (profile) {
             logProfileName.value = profile.name;
+            logProfileId.value = profile.id;
             showLogModal.value = true;
         }
     };
@@ -480,17 +496,26 @@
             <div class="space-y-8 lg:space-y-9 xl:col-span-2">
                 <!-- Subscription Panel -->
                 <SubscriptionPanel
+                    searchable
+                    :search-query="subscriptionSearchQuery"
+                    :filtered-count="filteredSubscriptionCount"
+                    :is-refreshing="isRefreshingSubscriptions"
+                    :refresh-error="subscriptionRefreshError"
+                    :last-refresh-at="lastSubscriptionRefreshAt"
                     :subscriptions="subscriptions"
                     :paginated-subscriptions="paginatedSubscriptions"
                     :current-page="subsCurrentPage"
                     :total-pages="subsTotalPages"
                     :is-sorting="isSortingSubs"
+                    :persistence-enabled="persistenceEnabled"
+                    @update-search="(query) => (subscriptionSearchQuery = query)"
                     @add="handleAddSubscription"
                     @delete="handleDeleteSubscriptionWithCleanup"
                     @change-page="changeSubsPage"
                     @update-node-count="handleUpdateNodeCount"
                     @refresh-all="batchUpdateAllSubscriptions"
                     @edit="(id) => handleEditSubscription(subscriptions.find((s) => s.id === id))"
+                    @applyDetectedName="handleApplyDetectedName"
                     @toggle-sort="isSortingSubs = !isSortingSubs"
                     @mark-dirty="markDirty"
                     @delete-all="showDeleteSubsModal = true"
@@ -579,14 +604,20 @@
         v-model:show="showBulkImportModal"
         @import="(txt, tag) => handleBulkImport(txt, tag)"
     />
-    <LogModal v-model:show="showLogModal" />
+    <LogModal
+        v-model:show="showLogModal"
+        :filter-profile-id="logProfileId"
+        :filter-profile-name="logProfileName"
+    />
     <Modal v-model:show="showDeleteSubsModal" @confirm="handleDeleteAllSubscriptionsWithCleanup"
         ><template #title>
             <h3 class="text-lg font-bold text-red-500">
                 {{ t('subscriptions.deleteAllConfirmTitle') }}
             </h3> </template
         ><template #body>
-            <p class="text-sm text-gray-400">{{ t('subscriptions.deleteAllConfirmBody') }}</p>
+            <p class="text-sm text-gray-500 dark:text-gray-400">
+                {{ t('subscriptions.deleteAllConfirmBody') }}
+            </p>
         </template></Modal
     >
     <Modal v-model:show="showDeleteNodesModal" @confirm="handleDeleteAllNodesWithCleanup"
@@ -595,7 +626,9 @@
                 {{ t('manualNodes.deleteAllConfirmTitle') }}
             </h3> </template
         ><template #body>
-            <p class="text-sm text-gray-400">{{ t('manualNodes.deleteAllConfirmBody') }}</p>
+            <p class="text-sm text-gray-500 dark:text-gray-400">
+                {{ t('manualNodes.deleteAllConfirmBody') }}
+            </p>
         </template></Modal
     >
     <Modal v-model:show="showBatchDeleteModal" @confirm="confirmBatchDelete">
@@ -616,7 +649,9 @@
                 {{ t('profiles.deleteAllConfirmTitle') }}
             </h3> </template
         ><template #body>
-            <p class="text-sm text-gray-400">{{ t('profiles.deleteAllConfirmBody') }}</p>
+            <p class="text-sm text-gray-500 dark:text-gray-400">
+                {{ t('profiles.deleteAllConfirmBody') }}
+            </p>
         </template></Modal
     >
 
@@ -667,6 +702,7 @@
         v-model:show="showSubModal"
         :is-new="isNewSubscription"
         :editing-subscription="editingSubscription"
+        :persistence-enabled="persistenceEnabled"
         @confirm="handleSaveSubscription"
     />
 

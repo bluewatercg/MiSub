@@ -1,7 +1,8 @@
 <script setup>
-    import { defineAsyncComponent, onMounted, watch, computed, ref } from 'vue';
+    import { defineAsyncComponent, onMounted, onUnmounted, watch, computed, ref } from 'vue';
     import RouteErrorBoundary from './components/ui/RouteErrorBoundary.vue';
-    import { useRoute } from 'vue-router';
+    import ConfirmDialog from './components/ui/ConfirmDialog.vue';
+    import { useRoute, useRouter } from 'vue-router';
     import { useThemeStore } from './stores/theme';
     import { useSessionStore } from './stores/session';
     import { useToastStore } from './stores/toast';
@@ -12,6 +13,10 @@
     import NavBar from './components/layout/NavBar.vue';
     import { detectLegacyD1 } from './lib/api.js';
     import { useI18n } from './i18n/index.js';
+    import { configureAuthGuard, translateRouteTitle } from './router/index.js';
+    import RouteProgress from './components/ui/RouteProgress.vue';
+    import { installRoutePrefetch, prefetchAllRoutes } from './utils/route-prefetch.js';
+    import { readSessionPreference } from './utils/session-preference.js';
 
     // Lazy components
     const Login = defineAsyncComponent(() => import('./components/modals/Login.vue'));
@@ -32,7 +37,22 @@
     );
 
     const route = useRoute();
-    const { t } = useI18n();
+    const router = useRouter();
+    const { t, locale } = useI18n();
+
+    // 路由级加载反馈：懒加载 chunk 解析期间 URL 与内容都不变，
+    // 这里在导航一开始就点亮顶部进度条，避免用户以为“点了没反应”。
+    const navPending = ref(false);
+    router.beforeEach((to, from) => {
+        if (to.path !== from.path) navPending.value = true;
+        return true;
+    });
+    router.afterEach(() => {
+        navPending.value = false;
+    });
+    router.onError(() => {
+        navPending.value = false;
+    });
     const themeStore = useThemeStore();
     const { theme } = storeToRefs(themeStore);
     const { initTheme } = themeStore;
@@ -60,6 +80,22 @@
     const isLoggedIn = computed(() => sessionState.value === 'loggedIn');
     const isPublicRoute = computed(() => route.meta.isPublic);
     const isSessionLoading = computed(() => sessionState.value === 'loading');
+    const loginPath = computed(() => {
+        const rawPath = sessionStore.publicConfig?.customLoginPath;
+        if (typeof rawPath === 'string' && rawPath.trim()) {
+            const normalized = rawPath.trim().replace(/^\/+/, '');
+            if (normalized && normalized !== 'login') return `/${normalized}`;
+        }
+
+        const rememberedPath = readSessionPreference('misub:login-path');
+        if (rememberedPath && rememberedPath.startsWith('/')) return rememberedPath;
+        return '/login';
+    });
+
+    configureAuthGuard(() => ({
+        state: sessionState.value,
+        loginPath: loginPath.value,
+    }));
 
     const showModernNavBar = computed(() => isLoggedIn.value && layoutMode.value === 'modern');
     const shouldHidePublicBranding = computed(() => {
@@ -132,9 +168,22 @@
         () => sessionStore.securityWarning?.message || t('notices.defaultPasswordWarning')
     );
 
+    // hover / focus / 触摸时预取路由 chunk；登录后空闲时再预热全部路由
+    let disposeRoutePrefetch = null;
+
     onMounted(async () => {
+        window.addEventListener('misub:unauthorized', handleUnauthorized);
         initTheme();
+        disposeRoutePrefetch = installRoutePrefetch(router);
+        const runIdle =
+            window.requestIdleCallback || ((fn) => window.setTimeout(fn, 1200));
+        runIdle(() => prefetchAllRoutes(router));
         await checkSession();
+    });
+
+    onUnmounted(() => {
+        window.removeEventListener('misub:unauthorized', handleUnauthorized);
+        if (disposeRoutePrefetch) disposeRoutePrefetch();
     });
 
     watch(
@@ -142,10 +191,12 @@
             route.fullPath,
             sessionStore.publicConfig?.customPage?.enabled,
             sessionStore.publicConfig?.customPage?.hideBranding,
+            // 切换语言时也要重算标题，否则会一直停在启动时的语言
+            locale.value,
         ],
         () => {
             if (typeof document === 'undefined') return;
-            const rawTitle = route.meta?.title ? String(route.meta.title) : '';
+            const rawTitle = translateRouteTitle(route, t);
             document.title = shouldHidePublicBranding.value
                 ? rawTitle || document.title || ''
                 : rawTitle
@@ -212,6 +263,25 @@
         toastStore.showToast(t('notices.discardedChanges'));
     };
 
+    const redirectUnauthenticatedRoute = () => {
+        if (sessionState.value !== 'loggedOut' || !route.meta?.requiresAuth) return;
+        if (route.path === loginPath.value) return;
+        router
+            .replace({ path: loginPath.value, query: { redirect: route.fullPath } })
+            .catch(() => {});
+    };
+
+    const handleUnauthorized = async () => {
+        const changed = await sessionStore.handleUnauthorized();
+        if (!changed) return;
+        toastStore.showToast(t('settings.authFailedRelogin'), 'error');
+        redirectUnauthenticatedRoute();
+    };
+
+    watch([sessionState, () => route.fullPath, loginPath], redirectUnauthenticatedRoute, {
+        immediate: true,
+    });
+
     const isCustomPageFullWidth = computed(() => {
         if (!isPublicRoute.value) return false;
         const cp = sessionStore.publicConfig?.customPage;
@@ -224,6 +294,8 @@
         :class="theme"
         class="min-h-screen flex flex-col text-gray-800 dark:text-gray-200 transition-colors duration-300 bg-gray-100 dark:bg-slate-950"
     >
+        <RouteProgress :active="navPending" />
+
         <!-- Navigation -->
         <NavBar v-if="showModernNavBar" :is-logged-in="true" @logout="logout" />
         <Header
@@ -369,6 +441,7 @@
         </main>
 
         <Toast />
+        <ConfirmDialog />
         <LegacyD1MigrationModal
             :show="showLegacyD1MigrationModal"
             :details="legacyD1Details"

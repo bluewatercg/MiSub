@@ -9,12 +9,14 @@
         watch,
     } from 'vue';
     import { useToastStore } from '../stores/toast.js';
+    import { getProfileShareIdentifier } from '../utils/profile-link.js';
     import { hasStoredLocale, useI18n } from '../i18n/index.js';
     import QRCode from 'qrcode';
     import { api } from '../lib/http.js';
     import ProfileGrid from '../components/public/ProfileGrid.vue';
     import BaseIcon from '../components/ui/BaseIcon.vue';
     import { parseCustomPageSource } from '../utils/custom-page-source.js';
+    import { copyTextToClipboard } from '../utils/clipboard.js';
 
     const isDev = import.meta.env.DEV;
 
@@ -128,6 +130,7 @@
     const fetchPublicProfiles = async () => {
         try {
             loading.value = true;
+            error.value = null;
             const data = await api.get('/api/public/profiles');
             if (data.success) {
                 publicProfiles.value = data.data;
@@ -139,10 +142,10 @@
                     setLocale(serverLocale);
                 }
             } else {
-                error.value = data.message || t('publicProfiles.fetchFailed');
+                error.value = t('publicProfiles.fetchFailed');
             }
         } catch (err) {
-            error.value = err.message;
+            error.value = t('publicProfiles.fetchFailed');
             console.error('Fetch error:', err);
         } finally {
             loading.value = false;
@@ -151,32 +154,14 @@
 
     const copyLink = async (profile) => {
         const token = config.value.profileToken || 'profiles';
-        const identifier = profile.customId || profile.id;
+        const identifier = getProfileShareIdentifier(profile);
         const link = `${window.location.origin}/${token}/${identifier}`;
 
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            try {
-                await navigator.clipboard.writeText(link);
-                showToast(t('publicProfiles.linkCopied'), 'success');
-            } catch (e) {
-                showToast(t('publicProfiles.copyFailedManual'), 'error');
-            }
-        } else {
-            const textArea = document.createElement('textarea');
-            textArea.value = link;
-            textArea.style.position = 'fixed';
-            textArea.style.left = '-9999px';
-            document.body.appendChild(textArea);
-            textArea.focus();
-            textArea.select();
-            try {
-                document.execCommand('copy');
-                showToast(t('publicProfiles.linkCopied'), 'success');
-            } catch (err) {
-                showToast(t('publicProfiles.copyFailedManual'), 'error');
-            }
-            document.body.removeChild(textArea);
-        }
+        const ok = await copyTextToClipboard(link);
+        showToast(
+            ok ? t('publicProfiles.linkCopied') : t('publicProfiles.copyFailedManual'),
+            ok ? 'success' : 'error'
+        );
     };
 
     const clients = ref([]);
@@ -188,6 +173,8 @@
                 clients.value = data.data;
             }
         } catch (e) {
+            // 客户端列表属辅助信息（推荐下载），失败时保持该区块为空即可，不必打扰访客；
+            // 核心订阅数据由 loadProfiles 单独处理并向访客提示。
             console.error('Failed to fetch clients', e);
         }
     };
@@ -258,7 +245,7 @@
             const canvas = qrCanvasRefs.value[profileId];
             if (canvas) {
                 const token = config.value.profileToken || 'profiles';
-                const identifier = profile.customId || profile.id;
+                const identifier = getProfileShareIdentifier(profile);
                 const link = `${window.location.origin}/${token}/${identifier}`;
                 try {
                     await QRCode.toCanvas(canvas, link, {
@@ -267,7 +254,9 @@
                         color: { dark: '#000000', light: '#FFFFFF' },
                     });
                 } catch (err) {
+                    // 生成失败时卡片内是空白，访客会以为功能坏了，需给出提示
                     console.error('Failed to generate QR code:', err);
+                    showToast(t('publicProfiles.qrGenerateFailed'), 'error');
                 }
             }
         }
@@ -424,10 +413,20 @@
             </template>
 
             <template #profiles>
-                <div v-if="loading">...</div>
-                <div v-else-if="error">{{ error }}</div>
+                <div v-if="loading" role="status" aria-live="polite">
+                    {{ t('publicProfiles.loading') }}
+                </div>
+                <div v-else-if="error" role="alert">
+                    <p>{{ error }}</p>
+                    <button type="button" @click="fetchPublicProfiles">
+                        {{ t('publicProfiles.retry') }}
+                    </button>
+                </div>
+                <div v-else-if="publicProfiles.length === 0" role="status">
+                    {{ t('publicProfiles.empty') }}
+                </div>
                 <ProfileGrid
-                    v-else-if="publicProfiles.length > 0"
+                    v-else
                     :profiles="publicProfiles"
                     :is-qr-expanded="isQRExpanded"
                     :profile-token="config.profileToken || 'profiles'"
@@ -454,7 +453,9 @@
         <!-- 默认布局模式 -->
         <template v-else>
             <!-- Hero Section (Left Aligned & Open) -->
-            <div class="relative pt-10 pb-10 lg:pt-16 lg:pb-14 z-10 overflow-visible">
+            <div
+                class="relative pt-6 pb-8 sm:pt-10 sm:pb-10 lg:pt-16 lg:pb-14 z-10 overflow-visible"
+            >
                 <div
                     class="max-w-7xl mx-auto px-6 sm:px-8 lg:px-12 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center relative"
                 >
@@ -576,6 +577,13 @@
                             {{ t('publicProfiles.retry') }}
                         </button>
                     </div>
+                    <div
+                        v-else-if="publicProfiles.length === 0"
+                        role="status"
+                        class="py-16 text-center text-gray-500 dark:text-gray-400"
+                    >
+                        {{ t('publicProfiles.empty') }}
+                    </div>
 
                     <!-- Profile Grid -->
                     <div v-else-if="publicProfiles.length > 0" class="animate-fade-in-up delay-300">
@@ -595,7 +603,7 @@
 
                 <!-- Clients Section (Visually Separated) -->
                 <div
-                    class="mt-16 pt-12 pb-10 border-t border-transparent bg-transparent dark:bg-transparent backdrop-blur-sm"
+                    class="mt-10 pt-8 pb-8 sm:mt-16 sm:pt-12 sm:pb-10 border-t border-transparent bg-transparent dark:bg-transparent backdrop-blur-sm"
                 >
                     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
                         <div class="text-center mb-16 relative">
@@ -677,7 +685,7 @@
                                     class="mt-6 flex items-center justify-between pt-4 border-t border-gray-50 dark:border-white/5"
                                 >
                                     <span
-                                        class="text-xs text-gray-400 bg-gray-50 dark:bg-white/5 px-2 py-1 misub-radius-md"
+                                        class="text-xs text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-white/5 px-2 py-1 misub-radius-md"
                                     >
                                         {{ getClientVersionLabel(client) }}
                                     </span>

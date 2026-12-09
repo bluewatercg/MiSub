@@ -4,7 +4,6 @@
  */
 
 import { parseNodeList } from '../modules/utils/node-parser.js';
-import { parseNodeInfo } from '../modules/utils/geo-utils.js';
 import { getProcessedUserAgent } from '../utils/format-utils.js';
 import { buildFetchProxyUrl } from '../utils/fetch-proxy-utils.js';
 import {
@@ -19,6 +18,15 @@ import { runOperatorChain } from '../utils/operator-runner.js';
 import { createTimeoutFetch } from '../modules/utils.js';
 import { assertPublicNetworkUrl } from '../modules/security-utils.js';
 import { isSuspiciousNodeCountDrop } from './node-cache-service.js';
+import {
+    ensureSnapshotForOutput,
+    getNodeSnapshotForOutput,
+    isNodePersistenceEnabled,
+} from './node-persistence-service.js';
+import {
+    applyFilterRules as applyFilterRulesShared,
+    applySubscriptionTransforms as applySubscriptionTransformsShared,
+} from './subscription-node-transform.js';
 
 /**
  * 订阅获取配置常量
@@ -44,7 +52,12 @@ const REAL_PROXY_PROTOCOLS = [
     'anytls://',
     'socks5://',
     'socks://',
+    'http://',
+    'https://',
+    'naive+https://',
+    'naive+quic://',
     'wireguard://',
+    'mierus://',
 ];
 
 /**
@@ -58,6 +71,262 @@ export function isRealProxyNode(node) {
     return REAL_PROXY_PROTOCOLS.some((protocol) => trimmed.startsWith(protocol));
 }
 
+/**
+ * 从订阅响应头中解析机场自报的名称（profile-title / content-disposition）。
+ *
+ * 这是目前最可靠的机场标识来源——由机场服务端自己声明，不依赖域名猜测。
+ * 常见形式：
+ *   Profile-Title: base64:<b64(名称)>     （Clash/mihomo 生态的约定）
+ *   Profile-Title: 名称                   （部分实现直接放明文）
+ *   Content-Disposition: attachment; filename*=UTF-8''名称
+ *
+ * @param {Headers|Object} headers 响应头（fetch Headers 或普通对象）
+ * @returns {string} 解析出的名称，取不到时返回空字符串
+ */
+export function parseSubscriptionProfileTitle(headers) {
+    const read = (name) => {
+        if (!headers) return '';
+        try {
+            if (typeof headers.get === 'function') return headers.get(name) || '';
+        } catch {
+            /* ignore */
+        }
+        const lower = name.toLowerCase();
+        for (const key of Object.keys(headers || {})) {
+            if (key.toLowerCase() === lower) return String(headers[key] || '');
+        }
+        return '';
+    };
+
+    const decodeBase64 = (value) => {
+        try {
+            const binary = atob(value);
+            const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+            return new TextDecoder('utf-8').decode(bytes);
+        } catch {
+            return '';
+        }
+    };
+
+    // 1. profile-title（首选）
+    let raw = String(read('profile-title') || '').trim();
+    if (raw) {
+        if (/^base64:/i.test(raw)) {
+            const decoded = decodeBase64(raw.slice(7).trim());
+            if (decoded) return decoded.trim();
+        } else {
+            return raw;
+        }
+    }
+
+    // 2. content-disposition 的 filename*
+    const disposition = String(read('content-disposition') || '');
+    if (disposition) {
+        const utf8 = disposition.match(/filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/i);
+        if (utf8) {
+            try {
+                return decodeURIComponent(utf8[1].trim()).trim();
+            } catch {
+                /* ignore */
+            }
+        }
+        const plain = disposition.match(/filename\s*=\s*"?([^";]+)"?/i);
+        if (plain) {
+            const name = plain[1].trim();
+            // 过滤掉通用占位名与纯扩展名
+            if (name && !/^(subscription|config|clash|sub)\.(yaml|yml|txt|conf)$/i.test(name)) {
+                return name.replace(/\.(yaml|yml|txt|conf)$/i, '').trim();
+            }
+        }
+    }
+
+    return '';
+}
+
+/**
+ * 从订阅 URL 推断机场主域名（用于后续抓取官网标题识别品牌）。
+ *
+ * 机场订阅常挂在子域名上，去掉常见的前缀/子域后可得到主域名：
+ *   sub1.gsafevpn.com      -> gsafevpn.com
+ *   dy11.baipiaoyes.com    -> baipiaoyes.com
+ *   api.5ufclub.com        -> 5ufclub.com
+ *   jms.937745389.xyz      -> 937745389.xyz
+ *
+ * 注意：对于 CDN / 托管平台域名（pages.dev、workers.dev、githubusercontent.com 等）
+ * 返回空字符串——它们不属于机场自有域名，抓标题只会得到平台错误页。
+ *
+ * @param {string} url 订阅源地址
+ * @returns {string} 主域名，无法推断时返回空字符串
+ */
+const NON_AIRPORT_HOSTS = [
+    /\.pages\.dev$/i,
+    /\.workers\.dev$/i,
+    /\.vercel\.app$/i,
+    /\.netlify\.app$/i,
+    /\.githubusercontent\.com$/i,
+    /\.github\.io$/i,
+    /\.r2\.dev$/i,
+    /\.trafficmanager\.net$/i,
+    /\.cloudfront\.net$/i,
+    /\.herokuapp\.com$/i,
+    /\.onrender\.com$/i,
+];
+
+export function inferAirportRootDomain(sourceUrl) {
+    const raw = String(sourceUrl || '').trim();
+    if (!/^https?:\/\//i.test(raw)) return '';
+
+    try {
+        const host = new URL(raw).hostname.toLowerCase();
+        if (!host.includes('.')) return '';
+        if (NON_AIRPORT_HOSTS.some((re) => re.test(host))) return '';
+
+        const parts = host.split('.');
+        const suffix = parts.slice(-2).join('.');
+        const rootLabelCount = MULTI_LABEL_PUBLIC_SUFFIXES.has(suffix) ? 3 : 2;
+        // 常见机场子域前缀（去掉后取主域名）
+        const COMMON_SUBDOMAIN_LABELS = new Set([
+            'sub',
+            'sub1',
+            'sub2',
+            'sub3',
+            'sub4',
+            'sub5',
+            'api',
+            'www',
+            'jms',
+            'dy',
+            'node',
+            'nodes',
+            'cdn',
+            's',
+            'go',
+            'get',
+            'link',
+            'links',
+            'v',
+            'v2',
+        ]);
+
+        let base;
+        if (parts.length >= 3) {
+            const first = parts[0];
+            const isCommonPrefix = COMMON_SUBDOMAIN_LABELS.has(first);
+            const isNumberedPrefix = /^[a-z]{0,4}\d+$/i.test(first); // 如 dy11 / sub12 / node3
+            base = parts.slice(-rootLabelCount);
+        } else {
+            base = parts;
+        }
+
+        const root = base.join('.');
+        // 至少要有 host.tld 两段
+        return root.split('.').length >= 2 ? root : '';
+    } catch {
+        return '';
+    }
+}
+
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+    'com.cn',
+    'net.cn',
+    'org.cn',
+    'gov.cn',
+    'com.hk',
+    'com.tw',
+    'co.uk',
+    'org.uk',
+    'me.uk',
+    'ac.uk',
+    'gov.uk',
+    'com.au',
+    'net.au',
+    'org.au',
+    'co.jp',
+    'co.kr',
+    'co.nz',
+    'com.sg',
+    'appspot.com',
+]);
+
+/**
+ * 抓取机场官网标题，作为品牌名的兜底识别来源。
+ *
+ * 仅当响应头没有自报名称时才调用，避免不必要的请求开销。
+ * 站点标题常见形态：`GsafeVPN` / `Wayne's Portal` / `Notice`
+ * 需要过滤掉 Cloudflare 拦截页、默认停机页等噪声。
+ *
+ * @param {string} rootDomain 机场主域名
+ * @param {Object} [options]
+ * @param {number} [options.timeout=5000] 超时（毫秒）
+ * @returns {Promise<string>} 品牌名，取不到时返回空字符串
+ */
+const NOISY_SITE_TITLES = [
+    /^attention required/i,
+    /^just a moment/i,
+    /cloudflare$/i,
+    /^notice$/i,
+    /^welcome$/i,
+    /^index$/i,
+    /^home$/i,
+    /^site not found/i,
+    /^404/i,
+    /^error/i,
+    /^nginx$/i,
+    /^apache/i,
+    /^default/i,
+    /^域名/i,
+    /^未找到/i,
+];
+
+export async function fetchAirportSiteTitle(rootDomain, options = {}) {
+    const { timeout = 5000 } = options;
+    const domain = String(rootDomain || '').trim();
+    if (!domain || !domain.includes('.')) return '';
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+        const response = await fetch(`https://${domain}/`, {
+            method: 'GET',
+            headers: {
+                'User-Agent':
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+                Accept: 'text/html,application/xhtml+xml',
+            },
+            redirect: 'follow',
+            signal: controller.signal,
+        });
+        if (!response.ok) return '';
+
+        // 只读前 64KB，标题一定在 <head> 里
+        const text = (await response.text()).slice(0, 65536);
+        const match = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        if (!match) return '';
+
+        const title = match[1]
+            .replace(/&amp;/g, '&')
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .replace(/\s+/g, ' ')
+            .trim();
+
+        if (!title || title.length > 60) return '';
+        if (NOISY_SITE_TITLES.some((re) => re.test(title))) return '';
+        return title;
+    } catch {
+        return '';
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * 解析 subscription-userinfo 响应头（流量信息）
+ * @param {string} header
+ * @returns {Object|null}
+ */
 export function parseSubscriptionUserInfoHeader(header) {
     if (typeof header !== 'string' || !header.trim()) return null;
 
@@ -88,7 +357,25 @@ export function buildSubscriptionNodeCacheKey(sub = {}) {
     return `node_cache_subscription_url_${Math.abs(hash).toString(36)}`;
 }
 
-async function readSubscriptionNodeCache(storage, sub) {
+/**
+ * 构建订阅"过滤配置"指纹（exclude 文本 + 算子链 + 旧版 nodeTransform）。
+ * 用于区分"节点数缩减是用户改了过滤配置"与"上游响应被截断"：
+ * 前者是预期行为，不应触发骤降保护或回退旧缓存。
+ */
+export function buildSubscriptionFilterFingerprint(sub = {}) {
+    const exclude = typeof sub.exclude === 'string' ? sub.exclude.trim() : '';
+    const operators = Array.isArray(sub.operators) ? JSON.stringify(sub.operators) : '';
+    const nodeTransform = sub.nodeTransform ? JSON.stringify(sub.nodeTransform) : '';
+    return JSON.stringify([exclude, operators, nodeTransform]);
+}
+
+/**
+ * 读取单机场订阅的保护性缓存（预览链路与输出链路共用）。
+ * @param {Object} storage 存储适配器
+ * @param {Object} sub 订阅对象（用于构建缓存 key）
+ * @returns {Promise<{nodes: string[], nodeCount: number, updatedAt: string, filterFingerprint?: string}|null>}
+ */
+export async function readSubscriptionNodeCache(storage, sub) {
     if (!storage?.get) return null;
     try {
         const cached = await storage.get(buildSubscriptionNodeCacheKey(sub));
@@ -111,6 +398,7 @@ async function writeSubscriptionNodeCache(storage, sub, nodes) {
             nodes: realNodes,
             nodeCount: realNodes.length,
             updatedAt: new Date().toISOString(),
+            filterFingerprint: buildSubscriptionFilterFingerprint(sub),
             sourceId: sub?.id || null,
             sourceName: sub?.name || '',
             sourceUrl: sub?.url || '',
@@ -124,12 +412,13 @@ async function writeSubscriptionNodeCache(storage, sub, nodes) {
 
 async function writeSubscriptionRuntimeInfo(storage, sub, runtimeInfo = {}) {
     if (!storage || !sub?.id) return false;
-    const { nodeCount, userInfo, lastGoodNodeCount } = runtimeInfo;
+    const { nodeCount, userInfo, lastGoodNodeCount, detectedName } = runtimeInfo;
     const hasUserInfo = Object.prototype.hasOwnProperty.call(runtimeInfo, 'userInfo');
     const hasLastGoodNodeCount = Object.prototype.hasOwnProperty.call(
         runtimeInfo,
         'lastGoodNodeCount'
     );
+    const hasDetectedName = typeof detectedName === 'string' && detectedName.trim().length > 0;
 
     try {
         const applyUpdate = (current) => {
@@ -143,6 +432,8 @@ async function writeSubscriptionRuntimeInfo(storage, sub, runtimeInfo = {}) {
                     ? { lastGoodNodeCount }
                     : {}),
                 ...(hasUserInfo ? { userInfo } : {}),
+                // 识别到的机场名：仅记录，不覆盖用户手动设置的 name
+                ...(hasDetectedName ? { detectedName: detectedName.trim() } : {}),
                 lastError: null,
                 lastUpdate: new Date().toISOString(),
             };
@@ -381,38 +672,14 @@ export async function generateCombinedNodeList(
 
     // [增强修复] 定义统一的订阅源级转换中枢
     const applySubscriptionTransforms = async (nodes, subSource) => {
-        if (!nodes || nodes.length === 0) return [];
-
-        let currentNodes = [...nodes];
-
-        // 1. [配置水合] 执行 Workflow 算子 (操作符)
-        let subOperators = ensureArray(subSource?.operators);
-        if (
-            !subOperators.length &&
-            subSource?.nodeTransform?.enabled &&
-            subSource.nodeTransform.operators
-        ) {
-            subOperators = ensureArray(subSource.nodeTransform.operators);
-        }
-
-        if (subOperators.length > 0) {
-            currentNodes = await runOperatorChain(currentNodes, subOperators, {
-                subName: subSource?.name,
-                userAgent,
-                config,
-            });
-        }
-
-        // 2. 应用传统的文本过滤规则 (exclude/include)
-        currentNodes = applyFilterRules(currentNodes, subSource);
-
-        return currentNodes;
+        return applySubscriptionTransformsShared(nodes, subSource, { userAgent, config });
     };
 
     // 重构后的手动节点处理逻辑
     const manualSubSourceGroups = misubs.filter((sub) => {
+        if (sub?.isFromSubProfile) return true;
         const url = typeof sub?.url === 'string' ? sub.url.trim() : '';
-        return Boolean(url) && !url.toLowerCase().startsWith('http');
+        return Boolean(url) && !/^https?:\/\//i.test(url);
     });
 
     let manualProcessedLines = [];
@@ -425,13 +692,15 @@ export async function generateCombinedNodeList(
                 plusAsSpace: Boolean(sub?.plusAsSpace),
             });
             const customNodeName = typeof sub.name === 'string' ? sub.name.trim() : '';
-            if (customNodeName) processedUrl = applyManualNodeName(processedUrl, customNodeName);
+            if (customNodeName && !sub?.isFromSubProfile)
+                processedUrl = applyManualNodeName(processedUrl, customNodeName);
 
             const nodeGroup = typeof sub.group === 'string' ? sub.group.trim() : '';
             if (prependGroupName && nodeGroup && !skipPrefixDueToRenaming)
                 processedUrl = prependNodeName(processedUrl, nodeGroup);
 
-            const shouldAddPrefix = shouldPrependManualNodes && !skipPrefixDueToRenaming;
+            const shouldAddPrefix =
+                shouldPrependManualNodes && !skipPrefixDueToRenaming && !sub?.isFromSubProfile;
             const finalRawUrl = shouldAddPrefix
                 ? prependNodeName(processedUrl, manualNodePrefix)
                 : processedUrl;
@@ -445,10 +714,16 @@ export async function generateCombinedNodeList(
             // Ignore
         }
     }
-    const processedManualNodes = manualProcessedLines.join('\n');
+
+    const processedManualNodeList = manualProcessedLines.join('\n');
 
     const httpSubs = misubs.filter(
-        (sub) => sub && sub.url && sub.url.toLowerCase().startsWith('http')
+        (sub) =>
+            !sub?.isFromSubProfile &&
+            sub &&
+            sub.url &&
+            /^https?:\/\//i.test(sub.url) &&
+            !/^https?:\/\/[^/?#]+:\d+\/?#/i.test(sub.url)
     );
     const limiter = createConcurrencyLimiter(FETCH_CONFIG.CONCURRENCY);
     let upstreamSuccessCount = 0; // 追踪真正从远程拉取成功的订阅数（不含 per-sub 缓存回退）
@@ -467,14 +742,52 @@ export async function generateCombinedNodeList(
                 nodeCount: 0,
                 userInfo: null,
             };
+            // 只提供给当前响应（流量/到期虚拟节点）使用；不写回 subscriptions。
             recordCurrentRequestRuntimeInfo(context, sub, runtimeInfo);
-            scheduleSubscriptionRuntimeInfoUpdate(context, storage, sub, runtimeInfo);
         };
+
+        // D1 节点持久化模式：有快照就只读快照；没有快照时做一次懒初始化
+        // （首次启用后，只有用户真正访问订阅组才会拉取并入库）。
+        if (context?.env && isNodePersistenceEnabled(context.env, context.config || {})) {
+            const budget = Number.isFinite(context.lazyInitBudget) ? context.lazyInitBudget : 3;
+            let snapshot = await getNodeSnapshotForOutput(context.env, sub);
+            const needsRefresh = !snapshot || snapshot.fingerprintMatches === false;
+            if (needsRefresh && budget > 0) {
+                context.lazyInitBudget = budget - 1;
+                snapshot = await ensureSnapshotForOutput(context.env, sub, { reason: 'subscription' });
+            }
+            if (!snapshot) {
+                recordEmptyRuntimeInfo();
+                return '';
+            }
+            recordCurrentRequestRuntimeInfo(context, sub, {
+                nodeCount: snapshot.nodeCount,
+                userInfo: snapshot.userInfo,
+            });
+            // 快照在入库时已经应用过该订阅的算子链与 include/exclude，
+            // 这里不能再转一次（否则重命名类算子会被叠加两次）。
+            const realSnapshotNodes = snapshot.nodes.filter(isRealProxyNode);
+            if (realSnapshotNodes.length === 0) return '';
+            const shouldPrependSubscriptions = profilePrefixSettings?.enableSubscriptions ?? true;
+            const shouldAddSubPrefix = shouldPrependSubscriptions && !skipPrefixDueToRenaming;
+            return shouldAddSubPrefix && sub.name
+                ? realSnapshotNodes.map((node) => prependNodeName(node, sub.name)).join('\n')
+                : realSnapshotNodes.join('\n');
+        }
         const readCachedNodes = async () => {
             if (!cacheEnabled) return [];
             const cached = await readSubscriptionNodeCache(storage, sub);
             return cached?.nodes || [];
         };
+        const readCacheEntry = async () => {
+            if (!cacheEnabled) return null;
+            return readSubscriptionNodeCache(storage, sub);
+        };
+        // 旧缓存没有指纹时视为"配置未变化"，保持原有的截断保护行为
+        const hasFilterConfigChanged = (cached) =>
+            Boolean(cached) &&
+            typeof cached.filterFingerprint === 'string' &&
+            cached.filterFingerprint !== buildSubscriptionFilterFingerprint(sub);
 
         try {
             const customUserAgent =
@@ -539,6 +852,11 @@ export async function generateCombinedNodeList(
 
             let validNodes = fallbackParsedObjects.map((node) => node.url);
 
+            // [截断检测基线] 骤降保护必须基于"过滤前"的上游真实节点数：
+            // 用户配置的 include/exclude 过滤与算子链造成的缩减是预期行为，
+            // 若基于过滤后的数量比较，开启仅包含过滤会导致输出被整体清空。
+            const upstreamRealNodeCount = validNodes.filter(isRealProxyNode).length;
+
             // --- 统一转换治理 (算子 + 过滤 + 组级诊断) ---
             validNodes = await applySubscriptionTransforms(validNodes, sub);
 
@@ -549,11 +867,11 @@ export async function generateCombinedNodeList(
             );
             if (
                 Number.isFinite(knownNodeCount) &&
-                isSuspiciousNodeCountDrop(knownNodeCount, realNodes.length)
+                isSuspiciousNodeCountDrop(knownNodeCount, upstreamRealNodeCount)
             ) {
                 const cachedNodes = await readCachedNodes();
                 console.warn(
-                    `[Subscription] Rejecting suspicious node-count drop for ${sub.id || sub.url} (${knownNodeCount} known -> ${realNodes.length} fetched)`
+                    `[Subscription] Rejecting suspicious node-count drop for ${sub.id || sub.url} (${knownNodeCount} known -> ${upstreamRealNodeCount} fetched)`
                 );
                 if (cachedNodes.length > 0) return cachedNodes.join('\n');
                 // Do not write nodeCount=0 here: this response is suspicious,
@@ -561,15 +879,19 @@ export async function generateCombinedNodeList(
                 return '';
             }
             if (cacheEnabled && realNodes.length === 0) {
-                return (await readCachedNodes()).join('\n');
-            }
-            if (cacheEnabled) {
-                const cachedNodes = await readCachedNodes();
-                if (isSuspiciousNodeCountDrop(cachedNodes.length, realNodes.length)) {
+                // 过滤条件变化后命中 0 节点是配置的预期结果，不能回退旧配置的缓存节点
+                const cached = await readCacheEntry();
+                if (!hasFilterConfigChanged(cached)) return (cached?.nodes || []).join('\n');
+            } else if (cacheEnabled) {
+                const cached = await readCacheEntry();
+                if (
+                    !hasFilterConfigChanged(cached) &&
+                    isSuspiciousNodeCountDrop(cached?.nodes?.length || 0, realNodes.length)
+                ) {
                     console.warn(
-                        `[SubscriptionCache] Refusing suspicious node-count drop for ${sub.id || sub.url} (${cachedNodes.length} -> ${realNodes.length})`
+                        `[SubscriptionCache] Refusing suspicious node-count drop for ${sub.id || sub.url} (${cached.nodes.length} -> ${realNodes.length})`
                     );
-                    return cachedNodes.join('\n');
+                    return cached.nodes.join('\n');
                 }
             }
             if (!cacheEnabled && realNodes.length === 0) {
@@ -585,13 +907,17 @@ export async function generateCombinedNodeList(
                 const userInfo = parseSubscriptionUserInfoHeader(
                     response.headers.get('subscription-userinfo')
                 );
+                // 机场识别：仅使用响应头自报名称（零额外请求）。
+                // 官网标题兜底改为「按需触发」——见 /api/detect_airport_name，
+                // 避免每次刷新订阅都多发一次外部请求（拖慢整体、增加失败面）。
+                const detectedName = parseSubscriptionProfileTitle(response.headers);
                 const runtimeInfo = {
                     nodeCount: realNodes.length,
                     userInfo,
+                    ...(detectedName ? { detectedName } : {}),
                     ...(realNodes.length >= 10 ? { lastGoodNodeCount: realNodes.length } : {}),
                 };
                 recordCurrentRequestRuntimeInfo(context, sub, runtimeInfo);
-                scheduleSubscriptionRuntimeInfoUpdate(context, storage, sub, runtimeInfo);
             }
 
             // 判断是否启用订阅前缀（智能重命名启用时跳过）
@@ -612,7 +938,7 @@ export async function generateCombinedNodeList(
     const processedSubContents = await Promise.all(subPromises);
 
     // --- 阶段 1: 原始数据汇聚 (Raw Data Aggregation) ---
-    const rawCombinedLines = (processedManualNodes + '\n' + processedSubContents.join('\n'))
+    const rawCombinedLines = (processedManualNodeList + '\n' + processedSubContents.join('\n'))
         .split('\n')
         .map((line) => line.trim())
         .filter(Boolean);
@@ -865,141 +1191,11 @@ function applyManualNodeName(nodeUrl, customName) {
  * @param {Object} sub - 订阅对象
  * @returns {Array} - 过滤后的节点列表
  */
-function applyFilterRules(validNodes, sub) {
-    const ruleText = sub.exclude;
-    if (!ruleText || ruleText.trim() === '') return validNodes;
-
-    const lines = ruleText
-        .split('\n')
-        .map((r) => r.trim())
-        .filter(Boolean);
-
-    if (lines.length === 0) return validNodes;
-
-    // 规则分割：--- 为分隔，keep: 为白名单
-    const dividerIndex = lines.findIndex((line) => line === '---');
-    const hasDivider = dividerIndex !== -1;
-
-    const excludeLines = hasDivider
-        ? lines.slice(0, dividerIndex)
-        : lines.filter((line) => !line.toLowerCase().startsWith('keep:'));
-
-    const keepLines = hasDivider
-        ? lines.slice(dividerIndex + 1)
-        : lines.filter((line) => line.toLowerCase().startsWith('keep:'));
-
-    const excludeRules = buildRuleSet(excludeLines, false);
-    const keepRules = buildRuleSet(keepLines, true);
-
-    const whitelistOnly = !hasDivider && keepRules.hasRules;
-    const shouldApplyWhitelist = (hasDivider && keepRules.hasRules) || whitelistOnly;
-
-    const afterExclude = whitelistOnly
-        ? [...validNodes]
-        : filterNodes(validNodes, excludeRules, 'exclude');
-
-    return shouldApplyWhitelist ? filterNodes(afterExclude, keepRules, 'include') : afterExclude;
+export function applyFilterRules(validNodes, sub) {
+    return applyFilterRulesShared(validNodes, sub);
 }
 
-/**
- * 应用订阅治理转换：算子链 + 基于文本的过滤
- * @param {string[]} nodeUrls
- * @param {Object} sub
- * @returns {Promise<string[]>}
- */
-async function applySubscriptionTransforms(nodeUrls, sub) {
-    if (!nodeUrls || nodeUrls.length === 0) return [];
 
-    let processed = [...nodeUrls];
-
-    // 1. 应用算子链 (如果有算子定义)
-    if (Array.isArray(sub.operators) && sub.operators.length > 0) {
-        processed = await runOperatorChain(processed, sub.operators);
-    }
-
-    // 2. 应用传统的过滤规则 (exclude/include)
-    processed = applyFilterRules(processed, sub);
-
-    return processed;
-}
-
-function buildRuleSet(lines, stripKeepPrefix = false) {
-    const protocols = new Set();
-    const patterns = [];
-
-    for (const rawLine of lines) {
-        let line = rawLine.trim();
-        if (!line || line === '---') continue;
-
-        if (stripKeepPrefix && line.toLowerCase().startsWith('keep:')) {
-            line = line.substring('keep:'.length).trim();
-        }
-        if (!line) continue;
-
-        if (line.toLowerCase().startsWith('proto:')) {
-            const parts = line
-                .substring('proto:'.length)
-                .split(',')
-                .map((p) => p.trim().toLowerCase())
-                .filter(Boolean);
-            parts.forEach((p) => protocols.add(p));
-            continue;
-        }
-
-        patterns.push(line);
-    }
-
-    const nameRegex = buildSafeRegex(patterns);
-    return {
-        protocols,
-        nameRegex,
-        hasRules: protocols.size > 0 || Boolean(nameRegex),
-    };
-}
-
-function buildSafeRegex(patterns) {
-    if (!patterns.length) return null;
-    try {
-        return new RegExp(patterns.join('|'), 'i');
-    } catch (e) {
-        console.warn('Invalid include/exclude regex, skipped:', e.message);
-        return null;
-    }
-}
-
-function filterNodes(nodes, rules, mode = 'exclude') {
-    if (!rules || !rules.hasRules) return nodes;
-    const isInclude = mode === 'include';
-
-    return nodes.filter((nodeLink) => {
-        // [升级] 传统过滤引擎现在也支持元数据/ISO感知
-        const nodeInfo = parseNodeInfo(nodeLink);
-        const protocol = nodeInfo.protocol || '';
-        const nodeName = nodeInfo.name || '';
-        const regionZh = nodeInfo.region || '';
-
-        // --- [ISO感知核心逻辑] ---
-        // 我们利用 geo-utils 中的 extractNodeRegion 来反查 ISO 代码
-        // 虽然 info 里没显式带 regionCode，但在 rules 匹配时增加深度检测
-        const protocolHit = protocol && rules.protocols.has(protocol);
-
-        let nameHit = false;
-        if (rules.nameRegex) {
-            // [双重匹配] 匹配原始名称、中文名，以及尝试匹配 ISO 关键词
-            nameHit = rules.nameRegex.test(nodeName) || rules.nameRegex.test(regionZh);
-
-            // 如果上述没中，但规则包含大写 ISO 代码，尝试深度匹配
-            if (!nameHit && /^[A-Z]{2}$/.test(rules.nameRegex.source)) {
-                // 这里可以进一步扩展，但为了性能目前保持双重匹配
-            }
-        }
-
-        if (isInclude) {
-            return protocolHit || nameHit;
-        }
-        return !(protocolHit || nameHit);
-    });
-}
 
 /**
  * 桥接模式：将旧版 NodeTransform 配置转换为新的 Operator 列表
